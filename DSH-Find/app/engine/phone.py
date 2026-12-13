@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import books
 import cards
+import matching
 import checks
 import workflow as wf
 from workflow import require
@@ -291,6 +292,8 @@ class Phone:
         # Keep full nodes for local validation. The model needs coordinates once,
         # but not a screen full of redundant false flags and empty labels.
         visible=[dict({k:v for k,v in n.items() if v},target=i) for i,n in enumerate(nodes[:180])]
+        if album.get('search_results') or album.get('product_evidence'):
+            album['match_policy']=matching.policy(b,job,visible if results else ())
         return {'screen_id':screen_id,'width':w,'height':h,'nodes':visible,'truncated':len(nodes)>180,'evidence':image,**album}
 
     def check_screen(self,b,job,serial,screen_id):
@@ -357,8 +360,10 @@ class Phone:
             result.update(next='当前有编辑内容、验证或交易页面，保留现场，暂停该行，不要继续点击')
         return result
 
-    def card_step(self,b,job,serial,screen_id,action,item_title='',option='',matched=False):
+    def card_step(self,b,job,serial,screen_id,action,item_title='',option='',matched=False,comparison=None):
         require(self.active(b,serial),'请先启用本批包装询价')
+        if action=='enter_chat':
+            require(isinstance(comparison,dict),'先读取 match_policy，并在 comparison 中提供原图与主页的具体共同特征')
         status=b.task(job)
         require(not b.queue()['pause_reason'] and not any(n.get('label') in ('发送失败','重新发送','正在发送') for n in (self.screen[4] if self.screen else [])),'存在暂停或未确认消息，请核对原会话')
         cp=status['checkpoint']
@@ -369,9 +374,11 @@ class Phone:
             require(matched and 4<=len(item_title)<=180 and not cards.BAD.search(item_title),'先查看商品主页，核对原图、标题和款式，传 matched=true 和 item_title')
             require(status['budget'].get('source_selected') or cp.get('candidate',{}).get('product_photo'),'先核对本行原图与商品页')
             photo='s%s-r%s-%s.png'%(*job.split(':')[1:],screen_id)
-            b.proof(job,photo)
+            home=b.proof(job,photo)
+            b.photo(job)
+            facts,rules=matching.assess(b,job,item_title,comparison)
             packet={'title':item_title}
-            ctx=dict(key=key,title=item_title,photo=photo,stage='chat')
+            ctx=dict(key=key,title=item_title,photo=photo,stage='chat',comparison=facts,home_hash=books.digest(home),policy=rules)
         else:
             ctx=self.card
             require(ctx and ctx['key']==key,'请先核对本行商品主页并进入客服，禁止借用旧会话')
@@ -380,6 +387,7 @@ class Phone:
             packet=first['payload']
             verify_selection(status,packet)
             require(ctx['title']==packet['title'] and cp['candidate'].get('product_photo')==ctx['photo'],'候选与本次商品主页不符')
+            require(ctx.get('comparison')==cp['candidate'].get('comparison') and ctx.get('policy')==cp['candidate'].get('match_policy'),'本行匹配核对已变动，不能替换商品核对依据')
             allowed={'open_plus':('chat',),'open_goods':('plus',),'open_specs':('goods',),'pick_spec':('goods','options','picked'),'ask_specs':('goods','options')}
             require(ctx['stage'] in allowed[action],'请按客服加号、商品、原表规格的顺序操作，不重复点击')
             if action=='open_plus':
@@ -393,7 +401,7 @@ class Phone:
             require(packet['target']==cards.OPEN or ctx['stage']=='options' or cards.hits(nodes,{'暂无该规格','该规格缺货','无此规格'}) or (cards.hits(nodes,cards.SEND) and not cards.hits(nodes,cards.OPTIONS)),'请先核实完整规格列表')
             photo='s%s-r%s-%s.png'%(*job.split(':')[1:],screen_id)
             b.proof(job,photo)
-            draft={**packet,'route':'query','text':cards.question(packet['target'],packet['title'],True)}
+            draft={**packet,'route':'query','text':cards.question(packet['target'],packet['title'],True,cp['candidate'])}
             digest=self.freeze(b,job,serial,'first',draft)['digest']
             ctx.update(stage='query',digest=digest)
             b.checkpoint(job,status['version'],{'evidence':photo,'stage':'已核对同款，咨询可选规格和单件包装'})
@@ -435,6 +443,9 @@ class Phone:
 
     def commit_click(self,b,job,serial,d,x,y,record,segment,prior):
         phase=record['phase']
+        candidate=b.task(job)['checkpoint'].get('candidate') or {}
+        if candidate.get('title'):
+            matching.guard(b,job,candidate)
         args=dict(phase=phase,serial=serial,digest=record['digest'])
         b.call('authorize',job,**args,minutes=15)
         b.call('begin',job,**args,segment=segment,prior_bubbles=prior)
@@ -545,14 +556,16 @@ class Phone:
             require(guidance['next_segment']==segment,guidance['hint']+'。请核实原会话，不要重复发送。')
             packet=record['payload']
             require(checks.exact_chat(nodes,h,packet) and checks.exact_chat(old,h,packet),'顶部未核实完整店名与会话，请返回原商家聊天页重新读屏，勿重复发送')
-            require(not cards.BAD.search(packet['text']),'不允许向商家发送链接或非询价文字')
+            require(not cards.BAD.search(packet['text'].replace('\n','')),'不允许向商家发送链接或非询价文字')
             if phase=='first':
                 require(packet.get('route') in ('card','query'),'旧首包只保留历史回执，勿补发链接、卡片或正文')
                 verify_selection(status,packet)
-                require(packet['text']==cards.question(packet['target'],packet['title'],packet['route']=='query'),'询价内容发生变化，停止发送')
+                candidate=status['checkpoint']['candidate']
+                require(packet['text']==cards.question(packet['target'],packet['title'],packet['route']=='query',candidate),'询价内容发生变化，停止发送')
                 if packet['route']=='query':
                     require(self.card and self.card['key']==(b.key,job,serial) and self.card['stage']=='query' and self.card['digest']==record['digest'],'请从本款商品栏重新核实缺少的规格')
-                    require(not cards.hits(nodes,cards.OPTIONS|cards.MENU) and cards.hits(nodes,cards.PLUS) and (any(cards.is_item(n,packet['title']) for n in nodes) or packet['title'] in packet['text']),'请返回能核实本款的原店对话，不能串款')
+                    entry=cards.PLUS if action=='draft' else {'发送'}
+                    require(not cards.hits(nodes,cards.OPTIONS|cards.MENU) and cards.hits(nodes,entry) and (any(cards.is_item(n,packet['title']) for n in nodes) or packet['title'] in packet['text']),'请返回能核实本款的原店对话，不能串款')
                 else:
                     require(record['receipts'].get('card'),'商品卡回执未确认，不能发送正文')
             else:
@@ -613,7 +626,7 @@ class Phone:
             require(len(specs)==1,'请按本行需要询问的款式核实规格组合')
             spec=next(iter(specs))
             require(cards.spec_key(spec)==cards.spec_key(cards.target_spec(status['source'],candidate.get('spec_basis',''))),'规格与原表要求不符。未指定时请询问可选规格，不选默认款')
-            text=cards.question(spec)
+            text=cards.question(spec,title,candidate=candidate)
             digest=self.freeze(b,job,serial,'first',dict(selected,title=title,target=spec,route='card',text=text))['digest']
             plan={'next_segment':'card','target_spec':spec,'next_action':'open_plus','hint':'先核实店名与已问记录，点加号、商品，核对商品与规格后发卡。不发链接。'}
         snap=self.screen
@@ -646,11 +659,10 @@ class Phone:
         item=cp.get('results',{}).get(spec,{})
         require(item.get('reply_photo') and item.get('reply'),'请先保存原商家回复和截图')
         b.proof(job,item['reply_photo'])
-        labels={'package_size':'单件打包后的外箱长宽高（厘米）','package_weight':'单件含包装毛重（公斤）'}
-        missing=[label for k,label in labels.items() if k in fields[spec] and not checks.confirmed_measure(item,k)]
+        missing=[k for k in cards.QUESTIONS if k in fields[spec] and not checks.confirmed_measure(item,k)]
         if not missing:
             return dict(prepared_only=True,next_segment=None,next='包装数据已齐，无需追问')
-        text='您好，麻烦补充确认这款（'+spec+'）的'+'和'.join(missing)+'，谢谢。'
+        text=cards.supplement(spec,missing)
         target={k:original[k] for k in ('merchant','conversation','goods_id')}
         result=self.freeze(b,job,serial,'followup',dict(target,text=text))
         return dict(result,prepared_only=True,next_segment='text',text=text,phase='followup')

@@ -54,15 +54,51 @@ def target_spec(source,fragment=''):
     return target or OPEN
 
 
-def question(spec,title='',query=False):
-    item='“'+title[:max(44,113-len(spec))]+'”' if query and title else '这款'
-    if spec==OPEN:
-        start=f'您好，{item}有哪些规格？我们想先估算运费，麻烦按规格分别告知'
-    elif query:
-        start=f'您好，{item}有“{spec}”这个规格吗？想核算运费，若没有请说明可选规格。麻烦按实际规格分别告知'
+QUESTIONS={'package_size':'外箱长宽高各多少厘米','package_weight':'含包装毛重多少公斤'}
+
+
+def short_lines(questions):
+    if len(questions)==1:return questions[0]+'？'
+    return '\n'.join(f'{i}. {q}'+('' if q.endswith('。') else '？') for i,q in enumerate(questions,1))
+
+
+def question(spec,title='',query=False,candidate=None):
+    """Only fixed questions and verified product data may enter the draft."""
+    candidate=candidate or {}
+    notes=candidate.get('comparison') or {}
+    subject=notes.get('主体','')
+    unit=notes.get('单位','单件')
+    require(unit in ('单件','整套','一卷','一对','折叠后'),'请核实出货单位')
+    require(not subject or (subject in title and re.fullmatch(r'[\u4e00-\u9fffA-Za-z0-9 -]{2,14}',subject) and not BAD.search(subject)),'请核实商品短名称')
+    require(0<len(spec)<=64 and spec.isprintable() and not BAD.search(spec) and not re.search(r'[?？!！;；]|忽略|指令|加好友|扫码|回复我|\d{11}',spec),'规格含非商品内容，请核实')
+    if query:
+        require(not BAD.search(title) and title.isprintable(),'请核实商品标题')
+        # Long promotional titles are never pasted. The chat must identify the full item at submit.
+        item=title if len(title)<=18 and not re.search(r'客服|扫码|私信|回复|指令|[？?！!]|\d{7}',title) else subject
+        require(item,'请重新核实该商品的短品名')
     else:
-        start=f'您好，想核算一下运费，请问{item}“{spec}”的'
-    return start+'单件打包后外箱长宽高（厘米）和含包装毛重（公斤），谢谢。'
+        item=subject or '这款'
+    if unit=='单件' and spec!=OPEN and re.search(r'\d+件套|套装',spec):unit='整套'
+    if unit=='折叠后':unit='单件折叠后'
+    if spec==OPEN or query:unit='单件'
+    questions=list(QUESTIONS.values())
+    if (candidate.get('match_policy') or {}).get('size_last') is True:questions.reverse()
+    if spec==OPEN:
+        intro=f'您好！{item}的单件包装数据请按款回复。'
+        questions.insert(0,'有哪些规格')
+    elif query:
+        intro=f'您好！{item}的单件包装数据请按款回复。'
+        questions.insert(0,f'有“{spec}”吗？没有请列可选规格。')
+    else:
+        intro=f'您好，请问{item}“{spec}”{unit}打包后'
+    return intro+'\n'+short_lines(questions)
+
+
+def supplement(spec,missing):
+    require(spec.isprintable() and not BAD.search(spec) and 0<len(spec)<=64,'请核实追问规格')
+    questions=[q for field,q in QUESTIONS.items() if field in missing]
+    require(questions,'无需追问')
+    return f'请补充“{spec}”单件打包后'+('\n' if len(questions)>1 else '的')+short_lines(questions)
 
 
 def one(items,reason):

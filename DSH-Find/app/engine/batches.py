@@ -377,7 +377,8 @@ class Batch:
             return None
 
     def photo(self,job):
-        row=self.task(job)['source']
+        require(job in self.rows,'任务不在本批次')
+        row=self.rows[job]
         require(row['image'],'当前行待补图')
         p=books.safe_file(self.folder/'原图',row['image'])
         require(books.digest(p)==row['image_sha256'],'原图与导入摘要不同')
@@ -646,6 +647,8 @@ class Batch:
                 cp=json.loads(db.execute('SELECT payload FROM progress WHERE job=?',(job,)).fetchone()[0])
                 cp.update(queue_state='finished',writeback_evidence=cp['verify']['detail'])
                 db.execute('UPDATE progress SET payload=?,version=version+1 WHERE job=?',(wf.json_text(cp),job))
+                import matching
+                matching.learn(db,self,job,cp)
             db.execute('INSERT OR REPLACE INTO export_version VALUES (?,?)',(self.sha,generation))
             os.replace(self.out,previous)
             installed=False

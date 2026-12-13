@@ -20,7 +20,7 @@ UI_PATCH=APP/'ui/web.yml'
 
 def setup():
     imaging=[DSH.parent/name for name in ('libvips-42.dll','libvips-cpp-8.18.7.dll','sharp-win32-x64-0.35.5.node')]
-    for path in [PY,DSH,ADB,PATCH,UI_PATCH,*imaging,APP/'engine/cards.py',APP/'engine/devices.py',APP/'engine/visual.py',APP/'engine/checks.py',APP/'pydeps/uiautomator2/assets/u2.apk',APP/'ui/index.js',APP/'ui/client.js',APP/'ui/package.json',SERVICE,APP/'engine/progress.py',APP/'skills/ai-image-sourcing/SKILL.md']:
+    for path in [PY,DSH,ADB,PATCH,UI_PATCH,*imaging,APP/'engine/matching.py',APP/'engine/cards.py',APP/'engine/devices.py',APP/'engine/visual.py',APP/'engine/checks.py',APP/'pydeps/uiautomator2/assets/u2.apk',APP/'ui/index.js',APP/'ui/client.js',APP/'required-skill.mjs',APP/'ui/package.json',SERVICE,APP/'engine/progress.py',APP/'skills/ai-image-sourcing/SKILL.md']:
         if not path.is_file():
             raise ValueError('未找到 '+str(path)+'。请完整解压原始安装包。')
     (WORK/'待找图').mkdir(parents=True,exist_ok=True)
@@ -47,10 +47,10 @@ def command():
 
 def check():
     version=subprocess.check_output([str(DSH),'--version'],encoding='utf-8',timeout=35).strip()
-    print('AI 找图询价  |  V1.0 RC7 交付候选版')
+    print('AI 找图询价  |  V1.0 RC9 交付候选版')
     print('运行环境版本',version)
     config=subprocess.check_output(command()+['--dump-config'],timeout=45)
-    if not all(name in config for name in (b'mcp-sourcing', b'sourcing-ui', b'tool-schedule', b'welcomeNoticeVersion')):
+    if not all(name in config for name in (b'sourcing-required-skill', b'mcp-sourcing', b'sourcing-ui', b'tool-schedule', b'welcomeNoticeVersion')):
         raise RuntimeError('未完整加载找图界面、工具或回访配置')
     tools=json.loads(subprocess.check_output([str(PY),'-B','-X','utf8',str(SERVICE),'--check'],timeout=45))
     if len(tools)!=9:
@@ -94,7 +94,7 @@ def main(arg):
         if not target.exists():
             shutil.copyfile(supplied,target)
         print('已放入待找图',target.name)
-    print('AI 找图询价  |  V1.0 RC7 交付候选版')
+    print('AI 找图询价  |  V1.0 RC9 交付候选版')
     print('网页「连接教程」可查看手机设置。关闭网页不会停止服务。')
     print('找图文件固定保存在',WORK,'，切换对话目录不会改变它。')
     print('在设置中登录或配置自己的看图模型。请勿分享个人设置和工作区。')
