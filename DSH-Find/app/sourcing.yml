@@ -1,0 +1,16 @@
+- insert:
+    - id: mcp-sourcing
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: sourcing
+        transport: stdio
+        command: !!js process.env.SOURCING_PYTHON
+        args:
+          - '-B'
+          - '-X'
+          - utf8
+          - !!js process.env.SOURCING_SERVER
+        cwd: !!js process.env.SOURCING_WORK
+        failOnStartupError: true
+        startupTimeoutMs: 45000
+        toolCallTimeoutMs: 180000

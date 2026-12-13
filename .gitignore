@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# 本地依赖与运行时（不入库）
+pydeps/
+python/
+deps/
+*.whl
+*.exe
+*.dll
+*.pyd
+
+# 打包产物与大数据文件
+*.zip
+*.7z
+*.xlsx
+*.sqlite3
+*.jsonl
+
+# 个人设置、凭据、工作区数据
+个人设置/
+工作区/
+.credentials.yaml
+.anonymous-user-id
+*.credentials*
+
+# 截图与图片证据
+*.png
+*.jpg
+*.jpeg
+*.webp
+
+# 编辑器与系统
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
