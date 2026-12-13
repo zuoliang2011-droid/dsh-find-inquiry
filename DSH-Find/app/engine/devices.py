@@ -115,7 +115,7 @@ class Monitor:
         self.pending=(key,reason)
         b=batches.Batch.load(key)
         q=b.queue()
-        if q['counts'].get('finished',0)!=q['total']:
+        if q['counts'].get('finished',0)+q['counts'].get('no_match',0)!=q['total']:
             if not q['pause_reason']:
                 b.call('batch-pause',reason=reason)
             if q['pause_reason'] in ('',PAUSE,SWITCH):
@@ -214,7 +214,7 @@ class Monitor:
             action=v.get('action',fn.__name__)
             serial=(v.get('data') or {}).get('serial') if action=='handoff' else v.get('serial')
             with self.lock:
-                if action in ('screen','enable_inquiry','handoff','freeze','prepare_question','devices') or fn.__name__=='phone_action':
+                if action in ('screen','enable_inquiry','handoff','freeze','prepare_question','settle','devices') or fn.__name__=='phone_action':
                     if serial:
                         try:
                             self.scan(full=False)

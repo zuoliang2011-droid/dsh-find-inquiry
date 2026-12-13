@@ -23,7 +23,7 @@ CT = '{http://schemas.openxmlformats.org/package/2006/content-types}'
 OFFICE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
 FIELDS = ('state','merchant','variant','link','package_size','package_weight','order_note','reply','reason','price','price_type','price_note','contact')
 HEAD = ('进度','店铺','核对规格','商品链接','外箱长宽高（厘米）','毛重（公斤）','尺寸备注','商家原话','待核实 / 说明','商品价格（元）','价格口径','价格依据','本轮询价')
-LABELS = dict(ready='待找货', needs_image='待补图', needs_review='待核实', awaiting_approval='待授权', waiting_reply='待回复', followup='待追问', writeback='待写回', finished='已完成', paused='暂停', reconcile='回执待核对', revisit_in_progress='回访中')
+LABELS = dict(ready='待找货', no_match='未找到合适的商品', needs_image='待补图', needs_review='待核实', awaiting_approval='待授权', waiting_reply='待回复', followup='待追问', writeback='待写回', finished='已核验写回', paused='暂停', reconcile='回执待核对', revisit_in_progress='回访中')
 
 
 def parse(data):
@@ -91,7 +91,11 @@ def read_rows(source, image_dir):
                 values = cells.get(row, {})
                 def value(key):
                     return values.get(cols.get(key), '').strip()
-                title, url, variant = value('title'), value('url'), value('specs')
+                title, url = value('title'), value('url')
+                # Shipping dimensions are estimates for freight, not the SKU being sourced.
+                spec_columns={str(v).strip().lower():k for k,v in cells.get(header,{}).items()}
+                variant=' '.join(dict.fromkeys(values.get(spec_columns[k],'').strip() for k in
+                    ('规格','商品规格','产品规格','型号','款式','颜色','尺码','商品尺寸','产品尺寸','尺寸','sku','spec') if k in spec_columns and values.get(spec_columns[k],'').strip()))
                 if not (title or url or variant or images.get(row)):
                     continue
                 index = cols.get('image')
@@ -181,14 +185,15 @@ def evidence_sheet(items, folder):
         sheet.set_column(0,1,14)
         sheet.set_column(2,2+len(HEAD)+5,30)
         sheet.set_column(9,10,42)
-        sheet.write_row(0,0,('工作表','原行号',*HEAD,'原图','商品图','规格截图','商家回复截图','价格凭证','会话截图','商家首答'))
+        sheet.write_row(0,0,('工作表','原行号',*HEAD,'原图','候选图 / 无匹配证据','规格截图','商家回复截图','价格凭证','会话截图','商家首答'))
         sheet.autofilter(0,0,len(items),len(HEAD)+8)
         for n,item in enumerate(items,1):
             sheet.set_row(n,320)
             sheet.write_row(n,0,[item['sheet'],item['row'],*strings(item)])
             if item.get('link'):
                 sheet.write_url(n,5,item['link'],string='查看商品')
-            for k, filename in enumerate(item.get(field) for field in ('image','product_photo','sku_photo','reply_photo','price_photo','chat_photo','first_reply_photo')):
+            candidate_key='search_photo' if item.get('state')=='no_match' else 'product_photo'
+            for k, filename in enumerate(item.get(field) for field in ('image',candidate_key,'sku_photo','reply_photo','price_photo','chat_photo','first_reply_photo')):
                 if not filename:
                     continue
                 path=safe_file(folder/('证据' if k else '原图'),filename)
@@ -273,7 +278,7 @@ def export(source, folder, items, headers, output):
                 evidence=parse(out.read('xl/worksheets/dsh.xml'))
                 wf.require(len(evidence.find(M+'sheetData'))==len(items)+1,'证据行数不符')
                 wf.require(len(list(evidence.iter(M+'hyperlink')))==sum(bool(i.get('link')) for i in items),'商品链接回读失败')
-                images=sum(bool(i.get(k)) for i in items for k in ('image','product_photo','sku_photo','reply_photo','price_photo','chat_photo','first_reply_photo'))
+                images=sum(bool(i.get(k)) for i in items for k in ('image','product_photo','search_photo','sku_photo','reply_photo','price_photo','chat_photo','first_reply_photo'))
                 if images:
                     drawing=parse(out.read('xl/drawings/dsh.xml'))
                     wf.require(len(drawing)==images,'证据图锚点数不符')

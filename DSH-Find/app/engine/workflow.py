@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import checks
+import time
 import hashlib
 import json
 import os
@@ -22,9 +24,11 @@ HEX = re.compile(r"[a-f0-9]{64}")
 LIMITS = {"image_search": 1, "title_search": 1, "candidate": 3, "page_recovery": 2, "vision": 4}
 QUOTE_FIELDS = {"price", "product_size", "net_weight", "package_size", "package_weight", "moq", "order_note"}
 BATCH_MODES = {"find_only", "packaging_inquiry"}
-QUEUE_STATES = {"ready", "needs_image", "needs_review", "awaiting_approval", "waiting_reply", "followup", "writeback", "finished"}
+QUEUE_STATES = {"ready", "needs_image", "needs_review", "no_match", "awaiting_approval", "waiting_reply", "followup", "writeback", "finished"}
 REVISIT_DELAY = timedelta(minutes=30)
-REVISIT_FIELDS = ("first_sent_at", "revisit_started_at", "revisit_checked_at", "revisit_decision")
+COLLECT_INTERVAL = timedelta(minutes=10)
+COLLECT_GROUP = 10
+REVISIT_FIELDS = ('first_sent_at','revisit_started_at','revisit_checked_at','revisit_decision','collect_status','collect_visits','collected_at')
 REVISIT_LABELS = {
     "no_reply_after_revisit": "30分钟回看后仍未回复",
     "partial_after_revisit": "回看后仍有缺项",
@@ -41,7 +45,10 @@ BATCH_SCHEMA = ("""CREATE TABLE IF NOT EXISTS batch (
 )""", "CREATE INDEX IF NOT EXISTS batch_job_order ON batch_job(workbook_sha256, sheet_index, source_row)",
 """CREATE TABLE IF NOT EXISTS question_route (
     job TEXT PRIMARY KEY, digest TEXT NOT NULL, chosen_at TEXT NOT NULL
-)""")
+)""", """CREATE TABLE IF NOT EXISTS send_attempt_time (
+    job TEXT, phase TEXT, segment TEXT, started_ns INTEGER NOT NULL,
+    PRIMARY KEY (job, phase, segment)
+)""", "CREATE TABLE IF NOT EXISTS export_version (batch TEXT PRIMARY KEY,generation TEXT NOT NULL)")
 HANDOFF_SCHEMA = """
 CREATE TABLE IF NOT EXISTS device_handoff (
     job TEXT, version INTEGER, prior_serial TEXT NOT NULL, serial TEXT NOT NULL,
@@ -115,17 +122,17 @@ def write_index(layout):
     root = Path(layout["batch_dir"])
     counts = {name: len([p for p in (root / name).rglob("*") if p.is_file()])
               for name in ("01-过程", "02-结果")}
-    deliverables = sorted(p.name for p in Path(layout["result_dir"]).iterdir() if p.is_file())
+    deliverables = sorted(str(p.relative_to(layout['result_dir'])) for p in Path(layout['result_dir']).rglob('*') if p.is_file())
     manifest = Path(layout["manifest"])
     sources = [p for p in Path(layout["source_dir"]).iterdir() if p.is_file()]
     lines = [f"# 批次索引：{root.name}", "",
-             "本批只有两个子目录。**对外交付的内容全部在 `02-结果`**，`01-过程` 只用于追溯和续跑。", "",
+             "优先打开 `02-结果/图文明细/商品图价与询价证据.xlsx`。原表副本供核对，写回不代表商家已回复。外发前检查截图隐私。", "",
              "| 位置 | 用途 | 状态 |", "| --- | --- | --- |",
              f"| `01-过程/manifest.json` | 任务清单：工作表与原始行 | {'已登记' if manifest.is_file() else '待生成'} |",
              f"| `01-过程/{SOURCE_DIR}` | 原始工作簿副本 | {'、'.join(p.name for p in sources) if sources else '未留存'} |",
              f"| `01-过程/原图` | 从源表提取的原图 | {len(list(Path(layout['images_dir']).iterdir()))} 个文件 |",
              f"| `01-过程/证据` | 图搜、规格、发送及回看证据 | {len(list(Path(layout['evidence_dir']).iterdir()))} 个文件 |",
-             f"| `02-结果` | **交付**：回填 Excel 与 results.json | {counts['02-结果']} 个文件 |", "",
+             f"| `02-结果` | 图文明细、原表回填副本及核验记录 | {counts['02-结果']} 个文件 |", "",
              "## 交付内容", ""]
     lines += [f"- `{name}`" for name in deliverables] or ["- 尚未生成，处理完成后在此列出"]
     lines += ["", "## 规则", "",
@@ -361,6 +368,27 @@ def aware_time(text):
     return value
 
 
+def receipt_clock(db,job,cp):
+    # RC1 sometimes received a model-supplied date from the previous year.
+    # Correct only in the projection, without rewriting old receipts or their evidence.
+    if not cp.get('first_sent_at') or cp.get('revisit_checked_at'):
+        return cp
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='send_attempt_time'").fetchone():
+        return cp
+    row=db.execute("SELECT t.started_ns FROM send_attempt_time t JOIN receipt r USING(job,phase,segment) WHERE t.job=? AND t.phase='first' AND t.segment='text' AND r.evidence IS NOT NULL",(job,)).fetchone()
+    if not row:
+        return cp
+    actual=datetime.fromtimestamp(row[0]/1e9,timezone.utc)
+    try:
+        delta=abs((actual-aware_time(cp['first_sent_at'])).total_seconds())
+    except (ValueError,TypeError):
+        delta=float('inf')
+    if delta>86400:
+        due=(actual+REVISIT_DELAY).isoformat()
+        cp=dict(cp,first_sent_at=actual.isoformat(),reply_at=due,reply_deadline=due)
+    return cp
+
+
 def batch_queue(db, args):
     batch = db.execute("SELECT * FROM batch WHERE workbook_sha256=?", (args.batch,)).fetchone()
     require(batch, "请先登记原工作簿批次")
@@ -387,8 +415,13 @@ def batch_queue(db, args):
                              EXISTS(SELECT 1 FROM receipt r WHERE r.job=j.job AND r.evidence IS NULL) AS unknown
                              FROM batch_job j LEFT JOIN progress p USING (job)
                              WHERE workbook_sha256=? ORDER BY sheet_index, source_row""", (args.batch,)):
-        checkpoint = json.loads(row["payload"] or "{}")
+        checkpoint = receipt_clock(db,row['job'],json.loads(row["payload"] or "{}"))
         state = checkpoint.get("queue_state", "ready")
+        if state=='ready' and batch['mode']=='packaging_inquiry' and checkpoint.get('results') and not attempts.get(row['job'],{}).get('text'):
+            state='needs_review'
+            checkpoint['reason']='已保留旧记录，未确认本轮正文，请核实来源及估计值，勿重发'
+        if row['paused'] and not checkpoint.get('reason'):
+            checkpoint['reason']='已暂停，未记录原因。请在原行核对候选、规格和发送状态'
         next_at = checkpoint.get("reply_at") if state == "waiting_reply" else None
         action = None
         if row["paused"]:
@@ -404,6 +437,8 @@ def batch_queue(db, args):
             elif not checkpoint.get("first_sent_at"):
                 action = "revisit_arm"
                 next_at = None
+            elif checkpoint.get('collect_status')=='buffered':
+                next_at=None
             elif aware_time(next_at) <= now:
                 action = "revisit"
         states[state] = states.get(state, 0) + 1
@@ -414,24 +449,55 @@ def batch_queue(db, args):
             receipts=attempts.get(row['job'],{})
             result=checkpoint.get('results') or {}
             specs=set(checkpoint.get('quote_fields') or result) | set(result)
+            if set(checkpoint.get('quote_fields') or {})=={'可选规格'} and result:
+                specs=set(result)-{'可选规格'}
             def has_value(spec,field):
-                v=str((result.get(spec) or {}).get(field) or '')
-                return bool(re.search(r'[1-9]',v) and not re.search('待核|未确认|未知|无法|缺失|未提供|净重|礼袋',v))
+                values=result.get(spec) or {}
+                return checks.same_specs([spec],values.get('variant') or spec) and bool(checks.confirmed_measure(values,field))
             weight=bool(specs) and all(has_value(k,'package_weight') for k in specs)
-            complete=weight and all(has_value(k,'package_size') for k in specs)
+            dimensions=bool(specs) and all(has_value(k,'package_size') for k in specs)
+            complete=weight and dimensions
             asked=bool(receipts.get('text'))
             history=not asked and bool(result) and any(item.get('reply_photo') for item in result.values())
+            attempt=next((v.get('reply') for v in result.values() if v.get('reply')),None)
+            if not weight and attempt and checks.ambiguous_weight(attempt):
+                info['weight_note']='未说明是否含包装'
+            elif not weight and attempt and re.search(r'约|左右|大概|估计|差不多',attempt):
+                info['weight_note']='仅有估重'
             metrics['asked']+=int(asked)
             metrics['complete_specs']+=int(complete)
-            metrics['missing_weight']+=int(not weight)
+            metrics['missing_weight']+=int(not weight and state!='no_match')
             metrics['history']+=int(history)
             metrics['unconfirmed']+=int(not asked)
-            contact=('待对账，禁止重发' if False in receipts.values() else '本轮正文已确认' if asked else '历史回复，本轮未发问' if history else '仅部分消息已确认，正文未确认' if receipts else '本轮正文未确认')
+            contact=('消息待核实，禁止重发' if False in receipts.values() else '本轮正文已确认' if asked else '历史回复，本轮未发问' if history else '仅部分消息已确认，正文未确认' if receipts else '本轮正文未确认')
+            if not asked and receipts.get('card') and False not in receipts.values():
+                contact='商品卡已确认，询价正文未确认'
+            if state=='no_match':
+                contact='未找到合适的商品，未询价'
             info.update(contact=contact,has_weight=weight,complete_specs=complete,asked=asked)
+            if checkpoint.get('collect_status'):
+                info.update(collect_status=checkpoint['collect_status'],collect_visits=checkpoint.get('collect_visits',0))
+            if state in ('finished','writeback'):
+                gaps=[]
+                if not asked:
+                    gaps.append(contact)
+                if not dimensions:
+                    gaps.append('未核准外箱长宽高')
+                if not weight:
+                    gaps.append('未核准含包装毛重'+('（'+info['weight_note']+'）' if info.get('weight_note') else ''))
+                if gaps:
+                    info['review_reason']='，'.join(gaps)
+            if state=='paused' and row['unknown']:
+                info['review_reason']='消息是否发出尚未确认，请先核对原会话，勿重发'
         jobs.append(info)
         if info["action"]:
             actions.append(info)
     priority = {"reconcile": 0, "writeback": 1, "followup": 2, "revisit": 3, "revisit_arm": 4, "ready": 5}
+    # The portable first pass prefers fresh rows. CLI keeps its writeback-first policy.
+    if getattr(args,'first_pass',False) and batch['mode']=='packaging_inquiry':
+        priority.update(ready=1,writeback=5)
+        if any(item.get('collect_status')=='active' and not item.get('collect_visits') and item['action']=='revisit' for item in actions):
+            priority.update(revisit=1,ready=2,followup=3)
     actions.sort(key=lambda item: (priority[item["action"]], item["reply_at"] or ""))
     next_revisit_at = min((item["reply_at"] for item in jobs
                            if item["state"] == "waiting_reply" and item["reply_at"]), default=None)
@@ -458,6 +524,10 @@ def update_progress(db, args):
         if prior.get("first_sent_at"):
             updated["reply_at"] = prior["reply_at"]
             updated["reply_deadline"] = prior["reply_deadline"]
+        if prior.get('collect_status'):
+            require(updated.get('queue_state') not in ('ready','followup'),'本组为只读回看，勿重新询价或追问')
+            if prior['collect_status'] in ('buffered','active'):
+                require(updated.get('queue_state')!='finished','本组正在回看，勿提前结案')
         if prior.get("revisit_started_at"):
             require(updated.get("queue_state", prior["queue_state"]) == "waiting_reply",
                     "请先保存回看结果或解除回看停点")
@@ -465,6 +535,13 @@ def update_progress(db, args):
             updated.setdefault("queue_state", prior["queue_state"])
         if "queue_state" in updated:
             require(updated["queue_state"] in QUEUE_STATES, "任务队列状态无效")
+            if prior.get('queue_state')=='no_match':
+                require(updated==prior,'该行已按未找到结束，仅明确补查时可重开')
+            if updated['queue_state']=='no_match':
+                require(not paused and not any(prior.get(k) or updated.get(k) for k in ('results','first_sent_at','revisit_decision','writeback_evidence')),
+                        '有历史回复或已发记录，不能按未找到结束')
+                require(not db.execute('SELECT 1 FROM round WHERE job=? UNION SELECT 1 FROM receipt WHERE job=?',(args.job,args.job)).fetchone(),'已有发送包或回执，不能改成未找到')
+                require(updated.get('reason','').strip() and updated.get('evidence') and updated.get('match_result') in ('no_similar','spec_mismatch','empty_results'),'需要本行图搜证据和无合适商品的具体原因')
             if updated["queue_state"] == "waiting_reply":
                 require(not prior.get("revisit_checked_at"), "单次回看已完成，不能再次排程")
                 require(aware_time(updated.get("reply_at")) <= aware_time(updated.get("reply_deadline")),
@@ -513,7 +590,12 @@ def update_progress(db, args):
     else:
         paused = args.action == "pause"
         if paused:
+            cp=json.loads(payload)
+            cp['reason']=getattr(args,'reason','') or cp.get('reason') or '本行暂停，请先核实候选与原会话，尚未核实的消息勿重发'
+            payload=json_text(cp)
             db.execute("UPDATE round SET approved_until=NULL WHERE job=?", (args.job,))
+        else:
+            db.execute("DELETE FROM budget WHERE job=? AND kind IN ('navigation','observations','candidate_moves','search_start','uploaded','source_selected','album_match','result_seen','route_started','album_ready','product_seen')",(args.job,))
     db.execute("INSERT OR REPLACE INTO progress VALUES (?,?,?,?)", (args.job, version + 1, paused, payload))
     result = {"version": version + 1, "paused": paused}
     if args.action == "reserve":
@@ -540,6 +622,12 @@ def reply_decision(db, job, observation, expired=False):
     requested = checkpoint.get("reply_fields", checkpoint.get("quote_fields"))
     require(isinstance(requested, dict) and requested, "请从原首包核对并登记各规格要求的 quote_fields")
     variants = observation.get("specs", {})
+    if set(requested)=={'可选规格'} and isinstance(variants,dict) and '可选规格' in variants:
+        require(not any(v=='confirmed' for v in variants['可选规格'].values()),'商家尚未说明对应款式，不可把不同规格标为已确认')
+    if set(requested)=={'可选规格'} and isinstance(variants,dict) and variants and '可选规格' not in variants:
+        verified={k for k,v in (checkpoint.get('results') or {}).items() if v.get('reply_photo') and checks.mentions(v.get('reply'),k)}
+        require(verified and set(variants)<=verified,'未指定规格时请先按商家原话和截图逐款登记，再核对回复')
+        requested={k:requested['可选规格'] for k in verified}
     require(isinstance(variants, dict) and variants.keys() <= requested.keys(), "回复规格不符合原询价清单")
     missing, conflicts, unavailable = {}, {}, {}
     for spec, required_fields in requested.items():
@@ -574,13 +662,79 @@ def arm_revisit(checkpoint, sent, now):
     return due
 
 
+def open_collection(db,batch,now,*,tail=False):
+    """Seal a wave in the ledger. No device actions or scheduler writes."""
+    meta=db.execute('SELECT mode,pause_reason FROM batch WHERE workbook_sha256=?',(batch,)).fetchone()
+    if not meta or meta['mode']!='packaging_inquiry' or meta['pause_reason']:
+        return []
+    pending=[]
+    for r in db.execute('SELECT j.job,p.paused,p.payload FROM batch_job j LEFT JOIN progress p USING(job) WHERE j.workbook_sha256=? ORDER BY j.sheet_index,j.source_row',(batch,)):
+        cp=json.loads(r['payload'] or '{}')
+        if r['paused']:
+            continue
+        if cp.get('queue_state','ready')=='ready' and not cp.get('results') and tail:
+            return []
+        if cp.get('collect_status')!='buffered' or cp.get('queue_state')!='waiting_reply':
+            continue
+        first=receipt_state(db,r['job'],'first')
+        if all(first.get(k) for k in send_parts(db,r['job'],'first')) and all(receipt_state(db,r['job'],'followup').values()):
+            pending.append((r['job'],cp))
+    if not tail and len(pending)<COLLECT_GROUP:
+        return []
+    sealed=[]
+    for job,cp in pending[:COLLECT_GROUP]:
+        cp.update(collect_status='active',reply_at=now.isoformat(),reply_deadline=(now+REVISIT_DELAY).isoformat(),reason='本组询价已发，等手机空闲后只读核对回复')
+        db.execute('UPDATE progress SET version=version+1,payload=? WHERE job=?',(json_text(cp),job))
+        sealed.append(job)
+    return sealed
+
+
+def revisit_text(cp,observation,spec):
+    texts=observation.get('reply_by_spec') or {}
+    raw=texts.get(spec) if isinstance(texts,dict) else None
+    if not raw and list(cp.get('quote_fields') or {})==[spec]:
+        raw=observation.get('reply')
+    return raw.strip()[:320] if isinstance(raw,str) else ''
+
+
+def persist_revisit(cp,observation,evidence):
+    # Save the reply, its screenshot and the measurement assessment atomically.
+    specs=observation.get('specs') or {}
+    if not specs and len(cp.get('quote_fields',{}))==1:
+        specs={next(iter(cp['quote_fields'])):{}}
+    for spec,fields in specs.items():
+        values=cp.setdefault('results',{}).setdefault(spec,{})
+        if values.get('reply_photo') and values['reply_photo']!=evidence:
+            values.setdefault('first_reply_photo',values['reply_photo'])
+        values['reply_photo']=evidence
+        raw=revisit_text(cp,observation,spec)
+        if raw:
+            values['reply']=raw
+        # A disproved or qualified number must never be exported later as exact.
+        for key in ('package_size','package_weight'):
+            if values.get(key) and not checks.confirmed_measure(values,key):
+                values[key]=''
+        missing=[]
+        for field,label in [('package_size','外箱尺寸'),('package_weight','含包装毛重')]:
+            if fields.get(field)=='confirmed' and not checks.confirmed_measure(values,field):
+                fields[field]='missing'
+                missing.append(label)
+            if fields.get(field)=='conflict':
+                values[field]=''
+        if missing:
+            # Keep diagnostic text separate from the merchant's evidence. A later
+            # verified measurement must not inherit a synthetic uncertainty marker.
+            observation.setdefault('incomplete_values',{})[spec]=missing
+
+
 def change_revisit(db, args):
     batch = batch_for_job(db, args.job)
     row = db.execute("SELECT * FROM progress WHERE job=?", (args.job,)).fetchone()
     require(batch and batch["mode"] == "packaging_inquiry" and not batch["pause_reason"],
             "仅处理已启用且未暂停的询价批次")
     require(row and not row["paused"] and row["version"] == args.version, "请使用未暂停任务的最新版本")
-    checkpoint = json.loads(row["payload"])
+    checkpoint = receipt_clock(db,args.job,json.loads(row["payload"]))
+    require(checkpoint.get('collect_status')!='buffered','本组未满十条，批尾先统一导出后再回看')
     require(checkpoint.get("queue_state") == "waiting_reply" and not checkpoint.get("revisit_checked_at"),
             "任务无需再次回看")
     first = receipt_state(db, args.job, "first")
@@ -605,6 +759,18 @@ def change_revisit(db, args):
             require(isinstance(evidence, str) and evidence.strip(), "请登记本次原会话核验证据")
             decision = reply_decision(db, args.job, observation)
             require(decision["next"] != "reconcile", "先核对未知发送回执")
+            if observation.get('state')=='anchored' and getattr(args,'first_pass',False) and evidence.lower().endswith('.png'):
+                persist_revisit(checkpoint,observation,evidence)
+                decision=reply_decision(db,args.job,observation)
+            grouped=checkpoint.get('collect_status')=='active'
+            if grouped:
+                require(args.read_only,'集中回看仅允许只读核实，不能自动发送')
+                if decision['next']=='draft_followup' and decision.get('unavailable'):
+                    decision['next']='merchant_unavailable'
+                require(evidence not in (checkpoint.get('revisit_decision') or {}).get('evidence_list',[]) and evidence not in (*first.values(),*followup.values()),'回看必须使用本次新截图，不能沿用发送证据')
+                decision['evidence_list']=[*(checkpoint.get('revisit_decision') or {}).get('evidence_list',[]),evidence]
+                checkpoint['collect_visits']=checkpoint.get('collect_visits',0)+1
+                checkpoint['collected_at']=now.isoformat()
             if decision["next"] == "wait":
                 decision["next"] = "no_reply_after_revisit"
             elif decision["next"] == "wait_after_followup":
@@ -617,11 +783,27 @@ def change_revisit(db, args):
             checkpoint.update(queue_state=state, revisit_checked_at=now.isoformat(),
                               revisit_decision=decision | {"observation": observation},
                               reason=REVISIT_LABELS[decision["next"]])
+            if grouped:
+                deadline=aware_time(checkpoint['reply_deadline'])
+                again=decision['next'] in ('no_reply_after_revisit','partial_after_revisit')
+                if again and now<deadline and checkpoint['collect_visits']<4:
+                    checkpoint.pop('revisit_checked_at',None)
+                    checkpoint.update(queue_state='waiting_reply',reply_at=min(now+COLLECT_INTERVAL,deadline).isoformat(),reason='暂无完整回复，已保留本次证据，等待下一轮只读回看')
+                else:
+                    checkpoint['collect_status']='closed'
+                    if decision['next']=='manual_review':
+                        checkpoint.update(queue_state='needs_review',reason='商家回复与原规格或证据不一致，需人工核实')
             if state != "followup":
                 db.execute("UPDATE round SET approved_until=NULL WHERE job=?", (args.job,))
         else:
             require(args.reason.strip(), "请记录本次未取得原会话证据的原因")
             checkpoint["reason"] = args.reason
+            if checkpoint.get('collect_status')=='active':
+                deadline=aware_time(checkpoint['reply_deadline'])
+                if now>=deadline:
+                    checkpoint.update(collect_status='closed',queue_state='needs_review',reason='无法核对原会话，保留人工复核。'+args.reason)
+                else:
+                    checkpoint['reply_at']=min(deadline,now+COLLECT_INTERVAL).isoformat()
         del checkpoint["revisit_started_at"]
     db.execute("UPDATE progress SET version=?,payload=? WHERE job=?",
                (args.version + 1, json_text(checkpoint), args.job))
@@ -636,15 +818,28 @@ def find_evidence(batch_dir, name):
     return None
 
 
-def verify_writeback(db, args):
+def verified_files(result,data=None):
+    if data is None:
+        data=read_object(result/'results.json')
+    books=[p for p in result.iterdir() if p.suffix.lower()=='.xlsx' and p.is_file() and p.stat().st_size>0]
+    if data.get('excel_sha256'):
+        require(len(books)==1 and file_digest(books[0])==data['excel_sha256'],'原表副本已变化，请先另存您的修改')
+    require(books,'02-结果 缺少已保存的 Excel 副本')
+    if data.get('visual_sha256'):
+        visual=result/'图文明细'/'商品图价与询价证据.xlsx'
+        require(visual.is_file() and file_digest(visual)==data['visual_sha256'],'图文结果已变化，请先另存您的修改')
+    return data,books
+
+
+def verify_writeback(db, args, checked_files=None):
     batch_dir = Path(args.batch_dir).resolve()
-    process, result = batch_dir / "01-过程", batch_dir / "02-结果"
+    process, result = batch_dir / "01-过程", getattr(args,'staged',batch_dir / "02-结果")
     require(process.is_dir() and result.is_dir(), "批次目录缺少 01-过程 或 02-结果，先运行 batch-layout")
     stray = sorted(p.name for p in batch_dir.iterdir() if p.is_file() and p.name != INDEX_NAME)
     require(not stray, f"批次根目录只允许索引文件，请把交付放入 02-结果：{'、'.join(stray)}")
     summary = result / "results.json"
     require(summary.is_file(), "02-结果 缺少 results.json")
-    data = json.loads(summary.read_text(encoding="utf-8-sig"))
+    data = checked_files[0] if checked_files else json.loads(summary.read_text(encoding="utf-8-sig"))
     require(isinstance(data.get("jobs"), list), "results.json 结构无效")
     number = int(args.job.rsplit(":", 1)[1])
     matched = [item for item in data["jobs"] if item.get("row") == number and item.get("job", args.job) == args.job]
@@ -653,10 +848,7 @@ def verify_writeback(db, args):
                     if key.endswith("_image") and isinstance(value, str) and value.strip()})
     missing = [name for name in names if not find_evidence(batch_dir, name)]
     require(not missing, f"结果引用的证据不存在：{'、'.join(missing)}")
-    books = [p for p in result.iterdir() if p.suffix.lower() == ".xlsx" and p.is_file() and p.stat().st_size > 0]
-    if data.get('excel_sha256'):
-        require(len(books)==1 and file_digest(books[0])==data['excel_sha256'], '副本已变化或目录含多份工作簿')
-    require(books, "02-结果 缺少已保存的 Excel 副本")
+    _,books=checked_files or verified_files(result,data)
     readback = args.readback.strip()
     require(readback, "请记录本次表格回读结果，例如表名、单元格区域和图片锚点")
     row = db.execute("SELECT * FROM progress WHERE job=?", (args.job,)).fetchone()
@@ -680,8 +872,8 @@ def schedule_plan(db, args):
     for row in db.execute("""SELECT j.job, j.source_row, p.payload FROM batch_job j
                              LEFT JOIN progress p USING (job) WHERE j.workbook_sha256=? AND COALESCE(p.paused,0)=0
                              AND NOT EXISTS (SELECT 1 FROM receipt r WHERE r.job=j.job AND r.evidence IS NULL)""", (args.batch,)):
-        checkpoint = json.loads(row["payload"] or "{}")
-        if (checkpoint.get("queue_state") == "waiting_reply" and checkpoint.get("reply_at")
+        checkpoint = receipt_clock(db,row['job'],json.loads(row["payload"] or "{}"))
+        if (checkpoint.get('collect_status')!='buffered' and checkpoint.get("queue_state") == "waiting_reply" and checkpoint.get("reply_at")
                 and not checkpoint.get("revisit_started_at") and not checkpoint.get("revisit_checked_at")):
             waiting.append((aware_time(checkpoint["reply_at"]), row["job"], row["source_row"]))
     require(waiting, "没有等待回看的行")
@@ -723,16 +915,24 @@ def move_job(db, args):
 
 
 def frozen_packet(db, args):
+    state=db.execute('SELECT payload FROM progress WHERE job=?',(args.job,)).fetchone()
+    require(not state or json.loads(state[0]).get('queue_state')!='no_match','未找到合适的商品，不允许创建发送包')
     packet = read_object(args.file)
     expected = {"serial", "buyer", "merchant", "conversation", "goods_id", "image_sha256", "link", "text"}
     if args.phase == "followup":
         expected -= {"image_sha256", "link"}
+    elif 'route' in packet:
+        expected=(expected-{'link'})|{'route','title','target'}
+        require(packet['route'] in ('card','query'),'未知商品咨询路径')
+        cp=json.loads(state[0]) if state else {}
+        require(cp.get('quote_fields') and list(cp['quote_fields'])==[packet.get('target')] and cp.get('candidate',{}).get('title')==packet.get('title'),'首包必须绑定本行商品和询问规格')
+        require('包装' in packet.get('text','') and '毛重' in packet['text'] and re.search('长×宽×高|长宽高|尺寸',packet['text']) and not re.search('https?://|www\\.',packet['text'],re.I),'只能发送单件外箱尺寸和毛重问题')
     require(set(packet) == expected and all(isinstance(v, str) and v.strip() for v in packet.values()),
             "发送包字段缺失或不符合约定")
     handoff = latest_handoff(db, args.job)
     require(not handoff or packet["serial"] == handoff["serial"], "发送包设备与交接设备不同")
     if args.phase == "first":
-        require(HEX.fullmatch(packet["image_sha256"]) and packet["link"].startswith("https://"), "主图摘要或链接无效")
+        require(HEX.fullmatch(packet['image_sha256']) and ('route' in packet or packet['link'].startswith('https://')), '主图摘要或链接无效')
     else:
         initial = db.execute("SELECT payload FROM round WHERE job=? AND phase='first'", (args.job,)).fetchone()
         original = receipt_state(db, args.job, "first")
@@ -756,6 +956,12 @@ def frozen_packet(db, args):
 
 
 def send_parts(db, job, phase):
+    if phase=='first':
+        row=db.execute("SELECT payload FROM round WHERE job=? AND phase='first'",(job,)).fetchone()
+        route=json.loads(row[0]).get('route') if row else None
+        if route=='card':return ('card','text')
+        if route=='query':return ('text',)
+    # RC6 and earlier: retain historical segment identities for reconciliation only.
     if phase=='first' and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='question_route'").fetchone():
         route=db.execute("SELECT 1 FROM question_route q JOIN round r ON r.job=q.job AND r.digest=q.digest WHERE q.job=? AND r.phase='first'",(job,)).fetchone()
         if route:
@@ -767,12 +973,13 @@ def choose_question(db,args):
     record=get_round(db,args)
     packet=json.loads(record['payload'])
     require(args.phase=='first' and record['digest']==args.digest,'请核对本行原始询价内容')
+    require('route' not in packet,'商品卡或规格咨询不能切换到旧链接路径')
     batch=batch_for_job(db,args.job)
     require(batch and batch['mode']=='packaging_inquiry' and not batch['pause_reason'],'批次未启用或已暂停')
     row=db.execute('SELECT paused,payload FROM progress WHERE job=?',(args.job,)).fetchone()
     require(row and not row['paused'],'请先核对并恢复当前行')
     fields=json.loads(row['payload']).get('quote_fields') or {}
-    require(fields and all(k.strip() and k in packet['text'] for k in fields),'询价正文必须包含全部已登记规格')
+    require(fields and all(k.strip() and checks.mentions(packet['text'],k) for k in fields),'询价正文必须包含全部已登记规格')
     require('毛重' in packet['text'] and '包装' in packet['text'] and re.search('长宽高|尺寸',packet['text']),'正文须明确询问含包装毛重和长宽高')
     receipts=receipt_state(db,args.job,'first')
     require(not receipts or set(receipts)=={'link'} and receipts['link'],'已有后续尝试或未知回执，禁止更改路径')
@@ -782,7 +989,7 @@ def choose_question(db,args):
 
 
 def segment_status(phase, receipts,parts=None):
-    labels={'link':'商品链接','image':'参考图','text':'询价正文'}
+    labels={'card':'已核对的商品卡','link':'历史商品链接','image':'参考图','text':'询价正文'}
     for part in parts or SEGMENTS[phase]:
         if part not in receipts:
             return {'next_segment':part,'hint':'下一段为'+labels[part]}
@@ -807,6 +1014,8 @@ def change_send_state(db, args):
     if args.action == "settle":
         require(args.segment in receipts and receipts[args.segment] is None, "此段无需对账或已确认")
         require(bool(args.evidence.strip()), "缺少本段新增回执证据")
+        if args.evidence.lower().endswith(('.png','.jpg','.jpeg')):
+            require(not db.execute('SELECT 1 FROM receipt WHERE job=? AND evidence=?',(args.job,args.evidence)).fetchone(),'同一截图不能确认不同消息，请重新核实新增消息')
         db.execute("UPDATE receipt SET evidence=? WHERE job=? AND phase=? AND segment=?",
                    (args.evidence, args.job, phase, args.segment))
         result = {"confirmed": args.segment}
@@ -818,6 +1027,9 @@ def change_send_state(db, args):
             now = datetime.now(timezone.utc)
             sent = aware_time(args.sent_at) if args.sent_at else now
             result["reply_at"] = arm_revisit(checkpoint, sent, now)
+            if getattr(args,'collect',False):
+                checkpoint.update(collect_status='buffered',collect_visits=0,reason='正文已确认，满十条或批尾集中收取反馈')
+                result.update(reply_at=None,collect_status='buffered')
         elif checkpoint.get("queue_state") == "followup":
             checkpoint.update(queue_state="writeback", reason="缺项已追问一次，保留现有回复")
         else:
@@ -825,6 +1037,11 @@ def change_send_state(db, args):
         version = (row["version"] if row else 0) + 1
         db.execute("INSERT OR REPLACE INTO progress VALUES (?,?,?,?)",
                    (args.job, version, row["paused"] if row else False, json_text(checkpoint)))
+        if phase=='first' and checkpoint.get('collect_status')=='buffered':
+            sealed=open_collection(db,args.batch,now)
+            if args.job in sealed:
+                version+=1
+                result.update(collect_status='active',collection_due=True,reply_at=now.isoformat())
         return result | {"version": version}
     row = db.execute("SELECT paused,payload FROM progress WHERE job=?", (args.job,)).fetchone()
     require(not row or not row[0], "任务处于暂停状态")
@@ -845,8 +1062,12 @@ def change_send_state(db, args):
     deadline = record["approved_until"]
     require(deadline and datetime.fromisoformat(deadline) > now, "发送包尚未确认或授权已过期")
     require(args.segment == remaining[0], "分段顺序不符或此段已发送")
+    started_ns=time.time_ns()
     db.execute("INSERT INTO receipt VALUES (?,?,?,NULL)", (args.job, phase, args.segment))
-    return {"segment": args.segment, "attempt_recorded": True}
+    db.execute('INSERT INTO send_attempt_time VALUES (?,?,?,?)',(args.job,phase,args.segment,started_ns))
+    if hasattr(args,'prior_bubbles'):
+        db.execute('INSERT OR REPLACE INTO budget VALUES (?,?,?)',(args.job,'before_'+phase+'_'+args.segment,args.prior_bubbles))
+    return {"segment": args.segment, "attempt_recorded": True,'started_ns':started_ns}
 
 
 def ledger(args):
@@ -868,6 +1089,8 @@ def ledger(args):
             return import_batch(db, args)
         if args.action in {"queue", "batch-pause", "batch-resume", "batch-mode"}:
             return batch_queue(db, args)
+        if args.action == 'collect-flush':
+            return open_collection(db,args.batch,datetime.now(timezone.utc),tail=True)
         if args.action == "schedule-plan":
             return schedule_plan(db, args)
         if args.action == "verify":
@@ -892,11 +1115,12 @@ def ledger(args):
         rounds = []
         for record in db.execute("SELECT * FROM round WHERE job=? ORDER BY phase", (args.job,)):
             rounds.append(dict(record) | {"payload": json.loads(record["payload"]),"parts":send_parts(db,args.job,record['phase']),
+                                          'attempt_ns':dict(db.execute('SELECT segment,started_ns FROM send_attempt_time WHERE job=? AND phase=?',(args.job,record['phase']))),
                                           "receipts": receipt_state(db, args.job, record["phase"])})
         handoff = latest_handoff(db, args.job)
         budget = dict(db.execute("SELECT kind,used FROM budget WHERE job=?", (args.job,)))
         return {"version": row["version"] if row else 0, "paused": bool(row and row["paused"]),
-                "checkpoint": json.loads(row["payload"]) if row else {}, "rounds": rounds,
+                "checkpoint": receipt_clock(db,args.job,json.loads(row["payload"])) if row else {}, "rounds": rounds,
                 "handoff": dict(handoff) if handoff else None, "budget": budget}
 
 
@@ -976,7 +1200,7 @@ def parse_args():
         if action == "authorize":
             command.add_argument("--minutes", type=int, default=15)
         if action in {"begin", "settle"}:
-            command.add_argument("--segment", choices=SEGMENTS["first"], required=True)
+            command.add_argument("--segment", choices=(*SEGMENTS['first'],'card'), required=True)
         if action in {"authorize", "begin", "settle", "handoff"}:
             command.add_argument("--serial", required=action in {"begin", "handoff"})
         if action in {"settle", "handoff"}:
