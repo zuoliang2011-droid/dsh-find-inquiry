@@ -949,6 +949,11 @@ def frozen_packet(db, args):
     identity = {key: value for key, value in packet.items() if key != "serial"}
     for row in db.execute("SELECT payload FROM round WHERE phase=? AND job<>?", (args.phase, args.job)):
         other = json.loads(row[0])
+        if args.phase=='first' and packet.get('route') and other.get('route'):
+            # Changing wording or question order must not let the same inquiry through twice.
+            same=all(other.get(k)==packet[k] for k in ('buyer','merchant','image_sha256'))
+            if same and (other.get('goods_id')==packet['goods_id'] or other.get('title')==packet['title']) and checks.same_specs([packet['target']],other.get('target')):
+                raise ValueError('相同发送包已在其他任务登记，请核对原任务')
         if all(other.get(key) == value for key, value in identity.items()):
             raise ValueError("相同发送包已在其他任务登记，请核对原任务")
     db.execute("INSERT OR REPLACE INTO round VALUES (?,?,?,?,NULL)", (args.job, args.phase, digest, encoded))

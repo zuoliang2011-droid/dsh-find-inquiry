@@ -1,4 +1,6 @@
 - insert:
+    - id: sourcing-required-skill
+      name: ./required-skill.mjs
     - id: mcp-sourcing
       name: '@deepseek-ai/dsh-mcp-client'
       config:

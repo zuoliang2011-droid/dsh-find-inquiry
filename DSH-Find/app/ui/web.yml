@@ -1,0 +1,26 @@
+# Web-only presentation. Keep the scheduler and all approval surfaces active.
+# Use the built-in browser, including path entry, in the packaged Windows runtime.
+- id: directory-picker
+  disabled: true
+- insert:
+    - id: sourcing-picker-host
+      name: '@deepseek-ai/dsh-host-directory-picker-browse'
+    - id: sourcing-picker-ui
+      name: '@deepseek-ai/dsh-client-ui-directory-picker-browse'
+- id: ui-settings-general
+  config:
+    welcomeNoticeVersion: '2026-09-28.1'
+- id: ui-settings-models
+  config:
+    credentialOnboarding: false
+- id: ui-brand-official
+  disabled: true
+- insert:
+    - id: sourcing-ui
+      name: ./index.js
+- id: ui-plugin-manager
+  disabled: true
+- id: ui-schedule
+  disabled: true
+- id: entry-customization
+  disabled: true
